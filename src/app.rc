@@ -1,0 +1,7 @@
+﻿#include <windows.h>
+
+// 应用图标（多尺寸：16/24/32/48/64/128/256）
+101 ICON "app.ico"
+
+// 应用清单：requireAdministrator（标准 UAC，不做任何绕过）
+1 24 "app.manifest"

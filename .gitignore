@@ -1,0 +1,20 @@
+# 构建产物
+build/
+*.o
+*.obj
+*.res
+*.log
+
+# 生成的中间文件
+app.res.o
+
+# 运行日志与状态
+ec-log/
+*.csv
+
+# IDE
+.vs/
+.vscode/
+*.user
+
+# 发布目录里的 exe 是要提交的，所以 dist/ 不忽略
