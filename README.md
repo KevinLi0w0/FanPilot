@@ -6,6 +6,22 @@
 [![Platform](https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-0078d4?style=flat-square)](#系统要求)
 [![License](https://img.shields.io/badge/License-MIT-green?style=flat-square)](LICENSE)
 
+> ### ⚠️ 关于杀毒软件报警
+>
+> **安装或使用过程中，杀毒软件 / Windows Defender 可能会报警或拦截，这属于正常现象（误报）。**
+>
+> 本程序需要做以下几件"高危特征"的事，因此容易被启发式规则命中：
+>
+> | 行为 | 为什么必须这么做 | 为什么被误判 |
+> |---|---|---|
+> | 安装后台服务 + 开机自启 | EC 访问必须 SYSTEM 权限，服务是唯一不需要每次弹 UAC 的方式 | 和"提权持久化"恶意软件特征重合 |
+> | 直接读写硬件（端口 I/O / MSR） | 风扇寄存器只能通过 EC 的 0x62/0x66 端口访问 | 和"底层硬件控制类木马"特征重合 |
+> | 读写 `C:\ProgramData\FanPilot` | 服务（SYSTEM）和 GUI（用户）需要共享配置 | 写入公共目录 |
+> | exe 未做代码签名 | 个人项目没有购买代码签名证书 | 未知发布者 |
+>
+> **如果被拦截，请把 `FanPilot.exe` 和 `FanPilotSvc.exe` 加入信任 / 白名单后再安装。**
+> 源码完全公开（`src/` 下约 3000 行），可以自行审计或自行编译：`pwsh -File build.ps1`。
+
 
 ![FanPilot 运行截图](docs/screenshot.png)
 
