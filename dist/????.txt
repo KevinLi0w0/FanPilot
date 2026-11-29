@@ -1,0 +1,17 @@
+﻿FanPilot 分发包
+==============
+
+文件：
+  FanPilot.exe     GUI（普通权限运行，双击不弹 UAC）
+  FanPilotSvc.exe  后台服务（SYSTEM，负责实际控温）
+
+首次安装（只需一次）：
+  1. 先安装 PawnIO：https://pawnio.eu/  （或 winget install namazso.PawnIO）
+  2. 右键 FanPilot.exe → 以管理员身份运行 → UAC 点"是"
+  3. 界面里点「安装服务」，服务会以 Automatic 启动
+
+之后使用：
+  直接双击 FanPilot.exe 即可，不需要管理员权限。
+
+卸载：
+  FanPilot.exe --uninstall-service   （需要管理员）
