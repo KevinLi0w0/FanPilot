@@ -18,3 +18,10 @@ ec-log/
 *.user
 
 # 发布目录里的 exe 是要提交的，所以 dist/ 不忽略
+
+# 发布包（走 GitHub Release，不进仓库）
+*.zip
+
+# 本地备份文件（部署时自动产生，不进仓库）
+*.bak
+*.bak-*

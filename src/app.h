@@ -1,4 +1,4 @@
-﻿#pragma once
+#pragma once
 #include "common.h"
 #include "ec/ec.h"
 #include "sensors/sensors.h"
@@ -41,6 +41,8 @@ struct AppState {
     int  msrStale = 0;
     int  cpuTemp = -1;
     int  gpuTemp = -1;
+    int  boardTemp = -1;        // EC 0x59 主板/供电区温度（慢速大热容）
+    bool boardUsed = false;     // 本轮是否参与了控制
     int  tempUsed = -1;
     int  dutyC = -1;
     int  dutyG = -1;

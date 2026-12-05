@@ -36,7 +36,7 @@ if ($Headless) {
         (Join-Path $root 'src\control\control.cpp'),
         (Join-Path $root 'tools\headless.cpp'),
         '-o', (Join-Path $build 'fanpilot-headless.exe'),
-        '-static-libgcc', '-static-libstdc++'
+        '-static', '-static-libgcc', '-static-libstdc++'
     )
     Invoke-Gpp $args1
     Write-Host "OK -> build\fanpilot-headless.exe" -ForegroundColor Green
@@ -73,7 +73,7 @@ $svcArgs = @(
     '-o', (Join-Path $build 'FanPilotSvc.exe'),
     '-mwindows',
     '-luser32', '-ladvapi32', '-lshell32',
-    '-static-libgcc', '-static-libstdc++'
+    '-static', '-static-libgcc', '-static-libstdc++'
 )
 Write-Host "building service..." -ForegroundColor Cyan
 Invoke-Gpp $svcArgs
@@ -100,7 +100,7 @@ $args2 = @(
     '-ld3d11', '-ldxgi', '-ld3dcompiler', '-ldwmapi',
     '-luser32', '-lgdi32', '-lshell32', '-lole32', '-ladvapi32',
     '-lcomctl32', '-limm32', '-lshlwapi',
-    '-static-libgcc', '-static-libstdc++'
+    '-static', '-static-libgcc', '-static-libstdc++'
 )
 $args2 = $args2 | Where-Object { $_ -ne '-municode-none' }
 Invoke-Gpp $args2

@@ -1,4 +1,4 @@
-﻿#include "control.h"
+#include "control.h"
 
 #include "json.hpp"
 
@@ -215,7 +215,8 @@ bool Config::load(std::string* err) {
         if (maxTemp < 60) maxTemp = 60;
         if (maxTemp > 100) maxTemp = 100;
         if (panicTemp <= maxTemp) panicTemp = maxTemp + 5;
-        if (intervalMs < 300) intervalMs = 300;
+        // 下限从 300ms 提到 1000ms：EC 总线与 BIOS 共享，轮询过快会撞车
+        if (intervalMs < 1000) intervalMs = 1000;
         if (intervalMs > 5000) intervalMs = 5000;
         LogLine("配置: 已载入 %s", p.c_str());
         return true;

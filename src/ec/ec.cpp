@@ -1,4 +1,4 @@
-﻿#include "ec.h"
+#include "ec.h"
 #include "ec_module_blob.h"
 #include "msr_module_blob.h"
 
@@ -63,12 +63,23 @@ static const uint32_t kIoctlLoad = kDevType | (0x821u << 2);
 static const uint32_t kIoctlExec = kDevType | (0x841u << 2);
 static const int      kFnNameLen = 32;
 
+// ------------------------------------------------------------------ EC 端口与状态位
 static const uint8_t  EC_CMD_PORT  = 0x66;
 static const uint8_t  EC_DATA_PORT = 0x62;
 static const uint8_t  EC_CMD_READ  = 0x80;
 static const uint8_t  EC_CMD_WRITE = 0x81;
-static const uint8_t  EC_OBF       = 0x01;
-static const uint8_t  EC_IBF       = 0x02;
+static const uint8_t  EC_OBF       = 0x01;   // Output Buffer Full：EC 有数据给我
+static const uint8_t  EC_IBF       = 0x02;   // Input Buffer Full：命令/数据尚未被 EC 取走
+
+// ------------------------------------------------------------------ 时序预算
+// 单位是"迭代次数"，每次迭代包含一次 IOCTL（约 5~20µs）。
+static const int     kBusFreeProbe = 16;      // 事务前探测总次数
+static const int     kBusStable    = 2;       // 需连续几次「IBF=0 且 OBF=0」才认定空闲
+static const int     kIbfTimeout   = 3000;    // 等 IBF 清零：约 30~60ms
+static const int     kObfTimeout   = 8000;    // 等 OBF 置位：约 80~160ms
+static const int     kDrainMax     = 4;       // 最多清 4 字节残留 OBF
+static const int     kFailCooldown = 5;       // 连续失败 5 次进入冷却
+static const int64_t kCoolDownMs   = 10000;   // 冷却 10 秒
 
 static const char* ExplainWin32(DWORD e) {
     switch (e) {
@@ -81,10 +92,14 @@ static const char* ExplainWin32(DWORD e) {
     }
 }
 
-void Ec::settle() { std::this_thread::yield(); }
-
+// ------------------------------------------------------------------ open / close
 bool Ec::open(std::string& err) {
     if (isOpen()) return true;
+
+    // 重置健康状态
+    failStreak_ = 0;
+    cooldownUntil_ = 0;
+    busySkips_ = 0;
 
     const bool admin = IsAdmin();
     LogLine("EC: 连接 PawnIO（管理员=%d）", admin ? 1 : 0);
@@ -170,6 +185,7 @@ void Ec::close() {
     LogLine("EC: 已断开");
 }
 
+// ------------------------------------------------------------------ 通道
 bool Ec::invoke(const char* fn, const uint64_t* in, int inCount, uint64_t* out, int outCount) {
     if (h_ == INVALID_HANDLE_VALUE) return false;
     if (inCount < 0) inCount = 0;
@@ -226,103 +242,188 @@ bool Ec::pioWrite(uint8_t port, uint8_t v) {
     return invoke("ioctl_pio_write", in, 2, nullptr, 0);
 }
 
-bool Ec::waitIbfClear(int spins) {
-    for (int i = 0; i < spins; i++) {
+// ------------------------------------------------------------------ 时序原语
+bool Ec::statusRead(uint8_t& s) {
+    return pioRead(EC_CMD_PORT, s);
+}
+
+bool Ec::waitIbfClear(int budget) {
+    for (int i = 0; i < budget; i++) {
         uint8_t s = 0;
-        if (!pioRead(EC_CMD_PORT, s)) return false;
+        if (!statusRead(s)) return false;
         if (!(s & EC_IBF)) return true;
-        settle();
+        if ((i & 511) == 511) ::SwitchToThread();
     }
     return false;
 }
 
-bool Ec::waitReadReady(int spins) {
-    if (obfState_ != 0) {
-        for (int i = 0; i < 5; i++) {
-            uint8_t s = 0;
-            if (!pioRead(EC_CMD_PORT, s)) return false;
-            if (s & EC_OBF) { obfState_ = 1; return true; }
-            settle();
+bool Ec::waitObfSet(int budget) {
+    for (int i = 0; i < budget; i++) {
+        uint8_t s = 0;
+        if (!statusRead(s)) return false;
+        if (s & EC_OBF) return true;
+        if ((i & 511) == 511) ::SwitchToThread();
+    }
+    return false;
+}
+
+// 只在 IBF=0（总线空闲，没有 in-flight 事务）时清理残留 OBF。
+// 空闲时缓冲区里的数据属于上一次遗留的垃圾，读走是安全的。
+// 若 IBF=1 说明别人正在发命令，立即退出，绝不清数据——这是旧版最致命的错误。
+bool Ec::drainStaleObf() {
+    for (int i = 0; i < kDrainMax; i++) {
+        uint8_t s = 0;
+        if (!statusRead(s)) return false;
+        if (s & EC_IBF) return false;        // 有人在发命令，别碰
+        if (!(s & EC_OBF)) return true;      // 缓冲区干净
+        uint8_t dummy = 0;
+        if (!pioRead(EC_DATA_PORT, dummy)) return false;
+        ::SwitchToThread();
+    }
+    return true;
+}
+
+// ------------------------------------------------------------------ 总线空闲判定
+//
+// 关键认知：IBF=0 并不等于「总线空闲」。
+// EC 取走命令后 IBF 就清零，但此时它可能正在执行该命令（几十 µs ~ 几 ms），
+// 即将把结果放进输出缓冲区（OBF=1）。如果在这个窗口插进我们的事务：
+//   - 我们的命令会与 EC 的响应交错，导致数据错乱；
+//   - ACPI 驱动稍后检查到 OBF=1 却发现自己没有 pending 请求，
+//     就上报事件 15「当无请求时，嵌入式控制器(EC)返回数据」。
+//
+// 实测（2026-12-05 对照实验）：只判 IBF 的版本运行 300 秒产生 3 次事件 15；
+// 停掉 FanPilot 后 240 秒为 0 次。改成「连续稳定」判定后应进一步下降。
+//
+// 因此要求连续 kBusStable 次采样都满足「IBF=0 且 OBF=0」，才认定总线真正空闲。
+// 遇到 OBF=1 且 IBF=0 时，那是无主残留，顺手清掉（安全）。
+//
+// 返回值： 1 = 空闲可用   0 = 总线忙（让路）   -1 = 底层读失败（计故障）
+int Ec::probeBusIdle() {
+    int stable = 0;
+    for (int i = 0; i < kBusFreeProbe; i++) {
+        uint8_t s = 0;
+        if (!statusRead(s)) return -1;
+
+        if (s & EC_IBF) {                    // 有人正在发命令
+            stable = 0;
+            ::SwitchToThread();
+            continue;
         }
-        obfState_ = 0;
-    }
-    for (int i = 0; i < spins; i++) {
-        uint8_t s = 0;
-        if (!pioRead(EC_CMD_PORT, s)) return false;
-        if (!(s & EC_IBF)) return true;
-        settle();
-    }
-    return false;
-}
-
-bool Ec::read(uint8_t reg, uint8_t& out, std::string* err) {
-    if (!isOpen()) { if (err) *err = "EC 未连接"; return false; }
-
-    // EC 是共享总线：ThrottleStop / RWEverything / AIDA64 会周期性抢总线，
-    // 单次失败很常见。这里做退避重试而不是立即放弃。
-    for (int attempt = 0; attempt < 8; attempt++) {
-        if (attempt > 0) ::Sleep(3 + attempt * 4);
-        uint8_t s0 = 0;
-        if (!pioRead(EC_CMD_PORT, s0)) { fails_++; if (err) *err = "读 0x66 失败"; return false; }
-
-        if (s0 & EC_OBF) {
+        if (s & EC_OBF) {                    // 有数据待处理：清掉残留后重新判定
             uint8_t dummy = 0;
             pioRead(EC_DATA_PORT, dummy);
-            settle();
-            if (!pioRead(EC_CMD_PORT, s0)) { fails_++; return false; }
+            stable = 0;
+            ::SwitchToThread();
+            continue;
         }
-        if (s0 & EC_IBF) { settle(); continue; }
-
-        if (!pioWrite(EC_CMD_PORT, EC_CMD_READ)) { settle(); continue; }
-
-        uint8_t s1 = 0;
-        if (!pioRead(EC_CMD_PORT, s1)) { settle(); continue; }
-        if (s1 & EC_IBF) { settle(); continue; }
-
-        if (!pioWrite(EC_DATA_PORT, reg)) { settle(); continue; }
-
-        if (waitReadReady(2000)) {
-            if (pioRead(EC_DATA_PORT, out)) return true;
-        }
-        settle();
-        ::Sleep(2);
+        if (++stable >= kBusStable) return 1;
     }
+    return 0;                                // 探测期内始终不稳定 → 让路
+}
+
+// ------------------------------------------------------------------ 健康状态
+bool Ec::inCooldown() const {
+    return cooldownUntil_ > 0 && NowMs() < cooldownUntil_;
+}
+
+void Ec::noteOk() {
+    failStreak_ = 0;
+    cooldownUntil_ = 0;
+}
+
+void Ec::noteFail() {
     fails_++;
-    if (err) *err = "EC 读超时";
-    return false;
+    failStreak_++;
+    if (failStreak_ >= kFailCooldown) {
+        cooldownUntil_ = NowMs() + kCoolDownMs;
+        LogLine("EC: 连续失败 %d 次，进入 %lld 秒冷却（期间不再访问总线，避免拖垮 BIOS）",
+                failStreak_, (long long)(kCoolDownMs / 1000));
+        failStreak_ = 0;
+    }
+}
+
+// ------------------------------------------------------------------ read / write
+//
+// 让路逻辑：
+//   EC 端口是 BIOS(AML) 与用户态共享的，硬件没有独占机制。两方交错就会互相
+//   破坏事务。因此本程序采用「客随主便」——探测到 IBF=1 立刻放弃本轮，
+//   不等待、不重试。
+//
+//   旧实现会在事务中途读走 OBF 数据丢弃，等于把 BIOS 正在等的响应吃掉，
+//   这会造成寄存器错位写入（写 0x2C 落到 0x2A/0x2B 之类），也是 ACPI 事件
+//   13「EC 未响应」/ 事件 15「无请求时返回数据」的直接来源。
+//
+bool Ec::read(uint8_t reg, uint8_t& out, std::string* err) {
+    if (!isOpen()) { if (err) *err = "EC 未连接"; return false; }
+    if (inCooldown()) { busySkips_++; if (err) *err = "EC 冷却中，跳过本轮"; return false; }
+
+    // ---- 1+2. 总线空闲判定（内部顺带清理无主残留）----
+    int idle = probeBusIdle();
+    if (idle < 0) { noteFail(); if (err) *err = "读状态端口 0x66 失败"; return false; }
+    if (idle == 0) {
+        // 不计入 failStreak：这是正常的总线竞争，让路即可
+        busySkips_++;
+        if (err) *err = "EC 忙或总线不稳定，本轮让路";
+        return false;
+    }
+
+    // ---- 3. 标准读事务 ----
+    if (!pioWrite(EC_CMD_PORT, EC_CMD_READ)) { noteFail(); if (err) *err = "写读命令失败"; return false; }
+    if (!waitIbfClear(kIbfTimeout))          { noteFail(); if (err) *err = "读命令未被 EC 接收"; return false; }
+    if (!pioWrite(EC_DATA_PORT, reg))        { noteFail(); if (err) *err = "写寄存器地址失败"; return false; }
+    if (!waitIbfClear(kIbfTimeout))          { noteFail(); if (err) *err = "地址未被 EC 接收"; return false; }
+    if (!waitObfSet(kObfTimeout))            { noteFail(); if (err) *err = "EC 读响应超时"; return false; }
+    if (!pioRead(EC_DATA_PORT, out))         { noteFail(); if (err) *err = "读数据端口失败"; return false; }
+
+    noteOk();
+    return true;
 }
 
 bool Ec::write(uint8_t reg, uint8_t val, std::string* err) {
     if (!isOpen()) { if (err) *err = "EC 未连接"; return false; }
+    if (inCooldown()) { busySkips_++; if (err) *err = "EC 冷却中，跳过本轮"; return false; }
 
-    for (int attempt = 0; attempt < 8; attempt++) {
-        if (attempt > 0) ::Sleep(3 + attempt * 4);
-        if (!waitIbfClear(2000)) continue;
-        if (!pioWrite(EC_CMD_PORT, EC_CMD_WRITE)) continue;
-        if (!waitIbfClear(2000)) continue;
-        if (!pioWrite(EC_DATA_PORT, reg)) continue;
-        if (!waitIbfClear(2000)) continue;
-        if (!pioWrite(EC_DATA_PORT, val)) continue;
-        writes_++;
-        return true;
+    // ---- 1+2. 总线空闲判定（内部顺带清理无主残留）----
+    int idle = probeBusIdle();
+    if (idle < 0) { noteFail(); if (err) *err = "读状态端口 0x66 失败"; return false; }
+    if (idle == 0) {
+        busySkips_++;
+        if (err) *err = "EC 忙或总线不稳定，本轮让路";
+        return false;
     }
-    fails_++;
-    if (err) *err = "EC 写超时";
-    return false;
+
+    // ---- 3. 标准写事务 ----
+    if (!pioWrite(EC_CMD_PORT, EC_CMD_WRITE)) { noteFail(); if (err) *err = "写命令失败"; return false; }
+    if (!waitIbfClear(kIbfTimeout))           { noteFail(); if (err) *err = "写命令未被 EC 接收"; return false; }
+    if (!pioWrite(EC_DATA_PORT, reg))         { noteFail(); if (err) *err = "写寄存器地址失败"; return false; }
+    if (!waitIbfClear(kIbfTimeout))           { noteFail(); if (err) *err = "地址未被 EC 接收"; return false; }
+    if (!pioWrite(EC_DATA_PORT, val))         { noteFail(); if (err) *err = "写数据失败"; return false; }
+    if (!waitIbfClear(kIbfTimeout))           { noteFail(); if (err) *err = "数据未被 EC 接收"; return false; }
+
+    writes_++;
+    noteOk();
+    return true;
 }
 
+// 写 -> 等稳定 -> 回读校验。
+// 优化：先读一次当前值，已经等于目标值就不写，减少一半总线事务。
 bool Ec::writeVerify(uint8_t reg, uint8_t val, std::string* err) {
     std::string e;
-    if (!write(reg, val, &e)) { if (err) *err = e; return false; }
-    ::Sleep(150);
+    uint8_t cur = 0, rb = 0;
 
-    uint8_t rb = 0;
+    // 预读：仅当读成功且值一致时短路（读失败不阻断后续写入）
+    if (read(reg, cur, &e) && cur == val) return true;
+
+    if (!write(reg, val, &e)) { if (err) *err = e; return false; }
+    ::Sleep(120);
+
     if (!read(reg, rb, &e)) { if (err) *err = e; return false; }
     if (rb == val) return true;
 
     LogLine("EC: 回读不符 reg=0x%02X 写=0x%02X 读=0x%02X，重试一次", reg, val, rb);
     if (!write(reg, val, &e)) { if (err) *err = e; return false; }
-    ::Sleep(150);
+    ::Sleep(120);
     if (!read(reg, rb, &e)) { if (err) *err = e; return false; }
     if (rb == val) return true;
 

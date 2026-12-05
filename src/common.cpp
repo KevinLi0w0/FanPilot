@@ -1,9 +1,11 @@
-﻿#include "common.h"
+#include "common.h"
 
 #include <cstdio>
 #include <cstring>
 #include <mutex>
 #include <share.h>
+#include <sys/stat.h>
+#include <io.h>
 
 namespace fanpilot {
 
@@ -12,6 +14,12 @@ static std::string  g_appDataDir;
 static std::FILE*   g_logFile = nullptr;
 static std::mutex   g_logMutex;
 static bool         g_console = false;
+
+// ------------------------------------------------------------------ 日志轮转
+// 单文件上限 2MB，保留 fanpilot.1.log ~ fanpilot.5.log，最旧的自动删除。
+// 按现在的写入频率（每 5~6 秒一条温度记录），2MB 大约能装 3~5 天。
+static const int64_t kLogMaxBytes = 2 * 1024 * 1024;
+static const int     kLogKeep     = 5;
 
 std::string W2U(const std::wstring& w) {
     if (w.empty()) return std::string();
@@ -137,6 +145,57 @@ void LogInit(bool console) {
     }
 }
 
+// 日志轮转：必须在已持有 g_logMutex 的前提下调用。
+// 超过 kLogMaxBytes 就把当前文件改名后移，保留最近 kLogKeep 份，最旧的删除。
+// _fstat64 开销只有微秒级，且日志写入本身频率很低（每秒最多几条），
+// 因此每次都检查，保证轮转及时。
+static void RotateLogIfNeededLocked() {
+    if (!g_logFile) return;
+
+    int fd = ::_fileno(g_logFile);
+    if (fd < 0) return;
+    struct _stat64 st;
+    if (::_fstat64(fd, &st) != 0) return;
+    if (st.st_size < kLogMaxBytes) return;
+
+    ::fclose(g_logFile);
+    g_logFile = nullptr;
+
+    // 注意：stem 必须是「目录 + 文件名前缀」，不能只用目录，
+    // 否则 "%s.1.log" 会拼到上级目录变成 Roaming\FanPilot.1.log。
+    std::string dir  = AppDataDir();
+    std::string stem = dir + "\\fanpilot";
+    std::string base = stem + ".log";
+    char a[512], b[512];
+
+    // 1) 删掉最旧的一份
+    snprintf(a, sizeof(a), "%s.%d.log", stem.c_str(), kLogKeep);
+    ::DeleteFileA(a);
+
+    // 2) 依次后移：.4→.5, .3→.4, .2→.3, .1→.2
+    for (int i = kLogKeep - 1; i >= 1; i--) {
+        snprintf(a, sizeof(a), "%s.%d.log", stem.c_str(), i);
+        snprintf(b, sizeof(b), "%s.%d.log", stem.c_str(), i + 1);
+        ::MoveFileExA(a, b, MOVEFILE_REPLACE_EXISTING);
+    }
+
+    // 3) 当前文件 → .1.log
+    snprintf(a, sizeof(a), "%s.1.log", stem.c_str());
+    ::MoveFileExA(base.c_str(), a, MOVEFILE_REPLACE_EXISTING);
+
+    // 4) 重新打开新文件
+    g_logFile = _fsopen(base.c_str(), "a+", _SH_DENYWR);
+    if (g_logFile) {
+        SYSTEMTIME st2;
+        ::GetLocalTime(&st2);
+        fprintf(g_logFile,
+                "%04d-%02d-%02d %02d:%02d:%02d.%03d  === 日志已轮转（超过 %lld KB），历史见 fanpilot.1~%d.log ===\n",
+                st2.wYear, st2.wMonth, st2.wDay, st2.wHour, st2.wMinute, st2.wSecond, st2.wMilliseconds,
+                (long long)(kLogMaxBytes / 1024), kLogKeep);
+        ::fflush(g_logFile);
+    }
+}
+
 void LogLine(const char* fmt, ...) {
     char buf[2048];
     SYSTEMTIME st;
@@ -151,6 +210,7 @@ void LogLine(const char* fmt, ...) {
     size_t len = strlen(buf);
     if (len + 1 < sizeof(buf)) { buf[len] = '\n'; buf[len + 1] = 0; }
     std::lock_guard<std::mutex> lk(g_logMutex);
+    RotateLogIfNeededLocked();               // 先检查轮转，本次写入进新文件
     if (g_console) fputs(buf, stdout);
     if (g_logFile) { fputs(buf, g_logFile); fflush(g_logFile); }
 }

@@ -1,4 +1,4 @@
-﻿// main.cpp — FanPilot 入口：窗口 / D3D11 / ImGui / 采样控制循环 / 托盘 / 看门狗
+// main.cpp — FanPilot 入口：窗口 / D3D11 / ImGui / 采样控制循环 / 托盘 / 看门狗
 #include "common.h"
 #include "app.h"
 #include "ui/ui.h"
@@ -28,6 +28,16 @@ static bool     g_running = true;
 static bool     g_headless = false;
 static bool     g_minimized = false;
 static bool     g_hidden = false;
+
+// 第二个实例发给第一个实例的自定义消息：请把已有窗口带到前台。
+//
+// 为什么不能让第二个实例直接 ShowWindow：
+//   窗口虽然被 ShowWindow 变成可见，但第一个实例进程内的 g_hidden 仍然是 true，
+//   渲染循环里的 `if (g_hidden) { Sleep(80); continue; }` 会继续跳过所有帧，
+//   于是屏幕上只剩一个「从未被绘制过」的空壳窗口——看起来就是透明/黑块，
+//   必须双击托盘图标走 CMD_SHOW 才能让 g_hidden 复位、渲染恢复。
+// 因此改为让本实例自己处理：收到消息后复位 g_hidden 再前置窗口。
+static const UINT WM_FANPILOT_SHOW = WM_APP + 0x51;
 static char     g_csvPath[MAX_PATH * 2] = {0};
 static int64_t  g_lastTick = 0;
 static int64_t  g_lastGpuPoll = 0;
@@ -158,6 +168,8 @@ static void ControlTick(bool force) {
             g_st.ecOk      = (s.ecOk != 0);
             g_st.cpuTemp   = s.cpuTemp;
             g_st.gpuTemp   = s.gpuTemp;
+            g_st.boardTemp = s.boardTemp;      // EC 0x59 主板/供电区
+            g_st.boardUsed = (s.boardUsed != 0);
             g_st.tempUsed  = s.tempUsed;
             g_st.dutyC     = s.dutyC;
             g_st.dutyG     = s.dutyG;
@@ -188,20 +200,27 @@ static void ControlTick(bool force) {
     }
 
     // ---- 采样（失败保持上次值，不清 -1，避免界面闪烁）----
+    // 节流：EC 总线与 BIOS 共享。原来的实现每个 tick 都读温度，
+    // 与 BIOS 的 EC 事务撞车后会造成 ACPI 事件 13/15。这里降到 2 秒一次。
     uint8_t v = 0;
     if (g_st.ecOk) {
-        if (g_st.ec.read(ecr::TEMP_CPU, v)) {
-            g_st.cpuEcTemp = v;
-            if (g_st.cpuStale > 0) g_st.cpuStale = 0;
-        } else {
-            if (g_st.cpuStale < 1000) g_st.cpuStale++;
+        static int64_t lastTemp = 0;
+        if (now - lastTemp >= 2000) {
+            lastTemp = now;
+            if (g_st.ec.read(ecr::TEMP_CPU, v)) {
+                g_st.cpuEcTemp = v;
+                if (g_st.cpuStale > 0) g_st.cpuStale = 0;
+            } else {
+                if (g_st.cpuStale < 1000) g_st.cpuStale++;
+            }
         }
         g_st.cpuStaleBad = (g_st.cpuStale >= 5);
-        // 占空比只是展示用，3 秒读一次足够，少占 EC 总线（ThrottleStop 会来抢）
+        // 占空比只是展示用，8 秒读一次足够，少占 EC 总线
         static int64_t lastDuty = 0;
-        if (now - lastDuty >= 3000) {
+        if (now - lastDuty >= 8000) {
             if (g_st.ec.read(ecr::DUTY_CPU, v)) g_st.dutyC = v;
             if (g_st.ec.read(ecr::DUTY_GPU, v)) g_st.dutyG = v;
+            if (g_st.ec.read(ecr::TEMP_2, v) && v > 0) g_st.boardTemp = v;   // 主板/供电区
             lastDuty = now;
 
             // GPU 风扇是否被别的程序（MSI Afterburner 等）接管：
@@ -253,6 +272,15 @@ static void ControlTick(bool force) {
     if (cpuOk && gpuOk)      used = std::max(g_st.cpuTemp, g_st.gpuTemp);
     else if (cpuOk)          used = g_st.cpuTemp;
     else if (gpuOk)          used = g_st.gpuTemp;
+
+    // 主板/供电区兜底（EC 0x59）：大热容慢速传感器，只在明显偏高时抬升目标。
+    // 实测 CPU 满载 90 秒它仅上升 2~3°C，因此不参与实时跟随。
+    const int kBoardTempFloor = 55;
+    g_st.boardUsed = false;
+    if (g_st.boardTemp > 0 && g_st.boardTemp >= kBoardTempFloor && g_st.boardTemp > used) {
+        used = g_st.boardTemp;
+        g_st.boardUsed = true;
+    }
 
     bool valid = (cpuOk || gpuOk) && used >= 15 && used <= 110;
     if (g_st.dryRun && !g_st.ecOk) { valid = true; used = 55; }
@@ -334,9 +362,10 @@ static void ControlTick(bool force) {
 static void HandleTrayCmd(UINT cmd) {
     switch (cmd) {
         case tray::CMD_SHOW:
+            g_hidden = false;
+            if (::IsIconic(g_st.hwnd)) ::ShowWindow(g_st.hwnd, SW_RESTORE);
             ::ShowWindow(g_st.hwnd, SW_SHOW);
             ::SetForegroundWindow(g_st.hwnd);
-            g_hidden = false;
             break;
         case tray::CMD_MODE_CURVE:
             g_st.cfg.mode = Mode::Curve; g_st.ctl.reset(); g_st.writtenCap = -1;
@@ -417,6 +446,19 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (cmd) HandleTrayCmd(cmd);
             return 0;
         }
+
+        case WM_FANPILOT_SHOW:
+            // 第二个实例请求显示：由本实例复位隐藏状态并前置窗口，
+            // 这样渲染循环会立刻恢复出帧，不会留下未绘制的透明壳。
+            g_hidden = false;
+            if (!g_running) break;
+            if (::IsIconic(hwnd)) ::ShowWindow(hwnd, SW_RESTORE);
+            ::ShowWindow(hwnd, SW_SHOW);
+            ::SetForegroundWindow(hwnd);
+            ::SetWindowPos(hwnd, HWND_TOP, 0, 0, 0, 0,
+                           SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+            LogLine("窗口: 收到第二个实例的显示请求，已复位隐藏状态并前置");
+            return 0;
 
         case WM_POWERBROADCAST:
             if (wp == PBT_APMRESUMEAUTOMATIC || wp == PBT_APMRESUMESUSPEND) {
@@ -788,12 +830,21 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int) {
     // ---- 单实例 ----
     HANDLE mtx = ::CreateMutexW(nullptr, FALSE, L"Local\\FanPilot_SingleInstance");
     if (::GetLastError() == ERROR_ALREADY_EXISTS) {
-        HWND old = ::FindWindowW(kClass, nullptr);
-        if (old) {
-            ::ShowWindow(old, SW_SHOW);
-            ::SetForegroundWindow(old);
+        // 已有实例：请求它自己把窗口带到前台，然后本进程退出。
+        // 第一个实例可能仍在初始化（窗口还没创建），所以最多重试 3 秒。
+        // 注意这里绝不能自己 ShowWindow —— 那会造成未绘制的透明窗口。
+        HWND old = nullptr;
+        for (int i = 0; i < 30; i++) {
+            old = ::FindWindowW(kClass, nullptr);
+            if (old) break;
+            ::Sleep(100);
         }
-        LogLine("已有一个实例在运行，唤起它并退出");
+        if (old) {
+            ::PostMessageW(old, WM_FANPILOT_SHOW, 0, 0);
+            LogLine("已有实例在运行，已请求它显示窗口，本次退出");
+        } else {
+            LogLine("已有实例在运行，但暂未找到窗口（可能仍在启动），本次退出");
+        }
         return 0;
     }
 

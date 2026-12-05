@@ -1,4 +1,4 @@
-﻿#pragma once
+#pragma once
 #include "common.h"
 
 namespace fanpilot {
@@ -13,6 +13,8 @@ struct SharedState {
     int  msrOk = 0;
     int  cpuTemp = -1;      // 内核温度（MSR），失败回退 EC
     int  gpuTemp = -1;
+    int  boardTemp = -1;    // EC 0x59：主板/供电区温度（慢速大热容传感器）
+    int  boardUsed = 0;     // 1 = 本轮 boardTemp 参与了控制（超过阈值）
     int  tempUsed = -1;
     int  dutyC = -1;
     int  dutyG = -1;

@@ -1,4 +1,4 @@
-﻿#include "ui.h"
+#include "ui.h"
 
 #include "imgui.h"
 
@@ -495,7 +495,8 @@ void drawStatusPill(AppState& st, ImVec2 p) {
 }
 
 // ------------------------------------------------------------------ 卡片
-void renderTempCard(const char* label, int temp, int cap, ImU32 accent, ImVec2 p0, ImVec2 p1) {
+void renderTempCard(const char* label, int temp, int cap, ImU32 accent, ImVec2 p0, ImVec2 p1,
+                    int boardTemp = -1, bool boardUsed = false) {
     ImDrawList* dl = ImGui::GetWindowDrawList();
     drawCard(dl, p0, p1);
 
@@ -517,6 +518,16 @@ void renderTempCard(const char* label, int temp, int cap, ImU32 accent, ImVec2 p
 
     ImFont* lf = fontOr(f15, ImGui::GetFont());
     dl->AddText(lf, lf->FontSize, V2(p0.x + S(13), p0.y + S(9)), accent, label);
+
+    // 主板/供电区温度（EC 0x59）：大热容慢速传感器，正常时仅作参考，
+    // 超过介入阈值真正参与控制后换成警示色并加 ▲。
+    if (boardTemp > 0) {
+        char bb[48];
+        snprintf(bb, sizeof(bb), "主板 %d°C%s", boardTemp, boardUsed ? " ▲" : "");
+        ImVec2 bs = sf->CalcTextSizeA(sf->FontSize, FLT_MAX, 0, bb);
+        dl->AddText(sf, sf->FontSize, V2(p1.x - bs.x - S(13), p0.y + S(11)),
+                    boardUsed ? kWarn : kText3, bb);
+    }
 
     char sub[64];
     if (cap == 0xFF)      snprintf(sub, sizeof(sub), "上限 不限制");
@@ -801,7 +812,7 @@ void uiRender(AppState& st) {
     ImVec2 c2(PAD + tempW + gap, y), c3(PAD + tempW * 2 + gap * 2, y + cardH);
     ImVec2 c4(PAD + tempW * 2 + gap * 3, y), c5(W - PAD, y + cardH);
 
-    renderTempCard("CPU 温度", st.cpuTemp, st.writtenCap, kCpu, c0, c1);
+    renderTempCard("CPU 温度", st.cpuTemp, st.writtenCap, kCpu, c0, c1, st.boardTemp, st.boardUsed);
     renderTempCard("GPU 温度", st.gpuTemp, st.writtenCap, kGpu, c2, c3);
     renderFanCard(st, c4, c5);
 

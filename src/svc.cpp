@@ -1,4 +1,4 @@
-﻿// svc.cpp — FanPilotSvc：以后台服务（SYSTEM）身份执行 EC 控制
+// svc.cpp — FanPilotSvc：以后台服务（SYSTEM）身份执行 EC 控制
 // 服务开机自动启动，全程无 UAC；GUI 以普通权限运行，只通过共享内存显示/改配置。
 #include "common.h"
 #include "shared.h"
@@ -24,6 +24,16 @@ static Config   g_cfg;
 
 static volatile bool g_running = false;
 
+// ------------------------------------------------------------------ 主板/供电区温度（EC 0x59）
+// 实测（2026-12-05，i7-12650H + RTX 4060）：
+//   静置 44°C → CPU 满载 90 秒后 46~47°C（同期 CPU 内核 45→56°C）
+//   负载停止后不回落（热容大）
+//   与 GPU 温度无相关性
+// 结论：这是一个大热容的慢速传感器（主板 / 供电模块附近），
+//       不能参与实时调速（响应要分钟级），只在它明显偏高时说明机箱内整体
+//       散热吃紧，此时抬升目标温度做兜底。
+static const int kBoardTempFloor = 55;   // 介入阈值（°C）
+
 // ------------------------------------------------------------------ 状态上报
 static void SetStatus(DWORD state, DWORD exitCode = 0, DWORD waitHint = 0) {
     g_status.dwServiceType = SERVICE_WIN32_OWN_PROCESS;
@@ -48,6 +58,7 @@ static void ControlLoop() {
     int64_t lastMsr = 0;
     int64_t lastGpu = 0;
     int64_t lastDuty = 0;
+    int64_t lastEc = 0;      // EC 温度采样节流
     int64_t lastHb = 0;
     int64_t start = NowMs();
     int64_t lastCfgSeq = -1;
@@ -103,19 +114,27 @@ static void ControlLoop() {
         }
 
         // ---- EC 采样 ----
+        // 节流：EC 总线与 BIOS 共享，采样越频繁越容易撞车。
+        // 温度 2 秒一次、占空比 8 秒一次，对风扇曲线完全够用，
+        // 总线占用时长降低到原来的 1/2 ~ 1/3。
         uint8_t v = 0;
         if (g_ec.isOpen()) {
-            if (g_ec.read(ecr::TEMP_CPU, v)) { cpuEcTemp = v; cpuStale = 0; }
-            else if (cpuStale < 1000) cpuStale++;
+            if (now - lastEc >= 2000) {
+                lastEc = now;
+                if (g_ec.read(ecr::TEMP_CPU, v)) { cpuEcTemp = v; cpuStale = 0; }
+                else if (cpuStale < 1000) cpuStale++;
+            }
 
-            if (now - lastDuty >= 3000) {
-                uint8_t d1 = 0, d2 = 0;
-                int dc = -1, dg = -1;
+            if (now - lastDuty >= 8000) {
+                uint8_t d1 = 0, d2 = 0, d3 = 0;
+                int dc = -1, dg = -1, db = -1;
                 if (g_ec.read(ecr::DUTY_CPU, d1)) dc = d1;
                 if (g_ec.read(ecr::DUTY_GPU, d2)) dg = d2;
+                if (g_ec.read(ecr::TEMP_2, d3))   db = d3;   // 主板/供电区温度
                 if (g_shm.lock()) {
                     if (dc >= 0) g_shm.ptr()->dutyC = dc;
                     if (dg >= 0) g_shm.ptr()->dutyG = dg;
+                    if (db > 0)  g_shm.ptr()->boardTemp = db;
                     g_shm.unlock();
                 }
                 lastDuty = now;
@@ -153,6 +172,17 @@ static void ControlLoop() {
         if (cpuOk && gpuOk) used = (cpuT > gpuT) ? cpuT : gpuT;
         else if (cpuOk) used = cpuT;
         else if (gpuOk) used = gpuT;
+
+        // 主板/供电区兜底：仅在它明显偏高（机箱内整体闷热）时抬升目标温度。
+        // 该传感器响应以分钟计，只做安全兜底，不参与实时跟随。
+        int boardT = g_shm.valid() ? g_shm.ptr()->boardTemp : -1;
+        bool boardUsed = false;
+        if (boardT > 0 && boardT >= kBoardTempFloor && boardT > used) {
+            used = boardT;
+            boardUsed = true;
+        }
+        if (g_shm.lock()) { g_shm.ptr()->boardUsed = boardUsed ? 1 : 0; g_shm.unlock(); }
+
         bool valid = (cpuOk || gpuOk) && used >= 15 && used <= 110;
 
         int cap = g_ctl.compute(valid ? (double)used : 0.0, valid);
@@ -201,8 +231,9 @@ static void ControlLoop() {
 
         if (now - lastHb > 5000) {
             lastHb = now;
-            LogLine("服务: CPU %d°C GPU %d°C 上限 %d 实际 %d/%d",
-                    cpuT, gpuT, written, g_shm.ptr() ? g_shm.ptr()->dutyC : -1,
+            LogLine("服务: CPU %d°C GPU %d°C 主板 %d°C%s 上限 %d 实际 %d/%d",
+                    cpuT, gpuT, boardT, boardUsed ? "(参与)" : "",
+                    written, g_shm.ptr() ? g_shm.ptr()->dutyC : -1,
                     g_shm.ptr() ? g_shm.ptr()->dutyG : -1);
         }
 
