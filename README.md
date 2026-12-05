@@ -1,4 +1,4 @@
-﻿# FanPilot
+# FanPilot
 
 **神舟战神 S8D6（广达 QNLXS）风扇曲线控温工具** — 图形化界面 · 后台服务 · 开机静默自启 · 单文件无依赖
 
@@ -133,14 +133,25 @@ FanPilot 直接写 EC 的**风扇占空比上限**寄存器（`0x2C` CPU / `0x2D
 Get-Service PawnIO
 ```
 
-### 2. 安装 FanPilot 后台服务（只需一次）
+### 2. 安装 FanPilot 后台服务
 
-把 `dist\FanPilot.exe` 和 `dist\FanPilotSvc.exe` **放在同一个目录**，然后：
+**推荐：双击 `安装或升级.cmd`**，UAC 点"是"，剩下的脚本全包：
 
-**右键 `FanPilot.exe` → 以管理员身份运行** → UAC 点"是" → 在界面里点一次「安装服务」。
-（或者命令行：`FanPilot.exe --install-service`）
+- 自动检测当前是全新安装还是从旧版本升级
+- 升级时会先停止并移除旧服务（否则 `FanPilotSvc.exe` 被占用，直接覆盖必然失败）
+- 用当前目录的程序重建服务并启动
+- 原地升级时自动备份旧 exe（`.old-日期`）
+
+```powershell
+# 脚本内部等价于（手动方式，不推荐）
+FanPilot.exe --install-service
+```
 
 服务安装后状态是 `Automatic`，**以后开机自动运行，不再需要管理员权限**。
+
+> ⚠️ **从 v1.0 升级**：脚本跑完还有一步必做 ——
+> **关机 → 拔电源 → 长按电源键 30 秒 → 插电开机**。
+> v1.1 只能保证不再写坏 EC，v1.0 已经写进 EC RAM 的错误状态必须断电才能清空。
 
 ### 3. 日常使用
 
@@ -150,6 +161,7 @@ Get-Service PawnIO
 - 拖动曲线上的点调整转速
 - 关闭窗口 = 收进托盘（服务继续控温）
 - 托盘图标 **双击** = 打开主界面；右键 = 菜单
+- **重复打开 `FanPilot.exe`** 会把已有窗口直接带到前台（不会再多开一个）
 
 ---
 
@@ -256,6 +268,11 @@ Get-Service PawnIO
 
 ## 卸载
 
+**推荐：双击 `卸载.cmd`**，UAC 点"是"。脚本会停止并删除服务、结束所有进程，
+并询问是否删除你的曲线配置。
+
+手动方式：
+
 ```powershell
 # 1. 卸载后台服务（需要管理员）
 FanPilot.exe --uninstall-service
@@ -266,6 +283,9 @@ Remove-Item -Recurse C:\ProgramData\FanPilot
 # 3. 卸载 PawnIO（可选）
 winget uninstall namazso.PawnIO
 ```
+
+> 卸载脚本无法删除 `FanPilot.exe` / `FanPilotSvc.exe` 本体文件（它们正被脚本所在目录使用），
+> 删完服务后手动删掉整个文件夹即可。
 
 ---
 
