@@ -61,6 +61,7 @@ $svcSources = @(
     (Join-Path $root 'src\shared.cpp'),
     (Join-Path $root 'src\ec\ec.cpp'),
     (Join-Path $root 'src\sensors\sensors.cpp'),
+    (Join-Path $root 'src\sensors\gmwmi.cpp'),
     (Join-Path $root 'src\control\control.cpp'),
     (Join-Path $root 'src\svc.cpp')
 )
@@ -73,6 +74,7 @@ $svcArgs = @(
     '-o', (Join-Path $build 'FanPilotSvc.exe'),
     '-mwindows',
     '-luser32', '-ladvapi32', '-lshell32',
+    '-lole32', '-loleaut32', '-lwbemuuid',
     '-static', '-static-libgcc', '-static-libstdc++'
 )
 Write-Host "building service..." -ForegroundColor Cyan
@@ -100,6 +102,7 @@ $args2 = @(
     '-ld3d11', '-ldxgi', '-ld3dcompiler', '-ldwmapi',
     '-luser32', '-lgdi32', '-lshell32', '-lole32', '-ladvapi32',
     '-lcomctl32', '-limm32', '-lshlwapi',
+    '-loleaut32', '-lwbemuuid',
     '-static', '-static-libgcc', '-static-libstdc++'
 )
 $args2 = $args2 | Where-Object { $_ -ne '-municode-none' }

@@ -43,6 +43,8 @@ public:
     bool isOpen() const { return h_ != INVALID_HANDLE_VALUE; }
 
     bool read(uint8_t reg, uint8_t& out, std::string* err = nullptr);
+    // 单次读取，不做一致性校验（供 read() 内部使用，也供诊断工具单独调用）
+    bool readOnce(uint8_t reg, uint8_t& out, std::string* err = nullptr);
     bool write(uint8_t reg, uint8_t val, std::string* err = nullptr);
     // 写 -> 等待稳定 -> 回读校验。若当前值已等于目标值则直接返回 true（不写）。
     bool writeVerify(uint8_t reg, uint8_t val, std::string* err = nullptr);
@@ -96,6 +98,11 @@ public:
     int readPackageTemp();   // CPU 封装温度（°C），失败返回 -1
     int readCoreMaxTemp();   // 各逻辑核心最高温度（°C），失败返回 -1
     int tjMax() const { return tjMax_; }
+
+    // 诊断用：读任意 MSR（只读，不写入）。给 msrdump 工具分析功耗限制状态。
+    bool readAny(uint32_t msr, uint64_t& v) { return readMsr(msr, v); }
+    // 写入 MSR。仅供 setpl 工具调整功耗限制使用，调用前务必确认 lock 位为 0。
+    bool writeAny(uint32_t msr, uint64_t v);
 
 private:
     bool readMsr(uint32_t msr, uint64_t& v);

@@ -18,6 +18,9 @@ struct SharedState {
     int  tempUsed = -1;
     int  dutyC = -1;
     int  dutyG = -1;
+    int  fan1Rpm = -1;      // 风扇1 转速（ACPI-WMI 0x200 的 a4）
+    int  fan2Rpm = -1;      // 风扇2 转速（ACPI-WMI 0x200 的 a5）
+    int  wmiOk = 0;         // 1 = ACPI-WMI 通道可用（温度走它，不再碰 EC 端口）
     int  targetCap = -1;    // 控制律算出的目标值
     int  capCpu = -1;       // 实际写进 0x2C（255 = FF）
     int  capGpu = -1;

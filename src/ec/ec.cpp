@@ -74,7 +74,9 @@ static const uint8_t  EC_IBF       = 0x02;   // Input Buffer Full：命令/数�
 // ------------------------------------------------------------------ 时序预算
 // 单位是"迭代次数"，每次迭代包含一次 IOCTL（约 5~20µs）。
 static const int     kBusFreeProbe = 16;      // 事务前探测总次数
-static const int     kBusStable    = 2;       // 需连续几次「IBF=0 且 OBF=0」才认定空闲
+// 2026-12-10 实测：本机 EC 在高频访问下会出现「地址错位」——读 0x2C 却拿到
+// 0x29 的值（0x90）。两次连续空闲不够，提高到 4 次能显著降低撞车概率。
+static const int     kBusStable    = 4;       // 需连续几次「IBF=0 且 OBF=0」才认定空闲
 static const int     kIbfTimeout   = 3000;    // 等 IBF 清零：约 30~60ms
 static const int     kObfTimeout   = 8000;    // 等 OBF 置位：约 80~160ms
 static const int     kDrainMax     = 4;       // 最多清 4 字节残留 OBF
@@ -354,7 +356,38 @@ void Ec::noteFail() {
 //   这会造成寄存器错位写入（写 0x2C 落到 0x2A/0x2B 之类），也是 ACPI 事件
 //   13「EC 未响应」/ 事件 15「无请求时返回数据」的直接来源。
 //
+// 对外读取：读两次并要求结果一致，过滤掉 EC 偶发返回的垃圾值。
+//
+// 2026-12-10 实测依据：
+//   连续 12 次采样 0x27~0x2F，出现 4 次读取失败（33%），并且 0x2C 会随机
+//   读到 144 或 0 —— 而 FanPilot 只会往 0x2C 写 0~100 或 255。也就是说
+//   这些异常值不是被写进去的，而是**读出来的就是错的**。
+//   单次读取不可信，因此这里改成「读两次、一致才采信」。
+//   代价是总线事务翻倍，但换来的是不会拿垃圾温度去做风扇决策。
 bool Ec::read(uint8_t reg, uint8_t& out, std::string* err) {
+    uint8_t v1 = 0, v2 = 0;
+    std::string e;
+
+    if (!readOnce(reg, v1, &e)) { if (err) *err = e; return false; }
+    ::Sleep(4);
+    if (!readOnce(reg, v2, &e)) { if (err) *err = e; return false; }
+
+    if (v1 != v2) {
+        // 两次不一致：不采信，也不计入硬故障（下一轮自然会重读）
+        busySkips_++;
+        if (err) {
+            char b[96];
+            snprintf(b, sizeof(b), "两次读取不一致（%d / %d），丢弃本次结果", v1, v2);
+            *err = b;
+        }
+        return false;
+    }
+
+    out = v1;
+    return true;
+}
+
+bool Ec::readOnce(uint8_t reg, uint8_t& out, std::string* err) {
     if (!isOpen()) { if (err) *err = "EC 未连接"; return false; }
     if (inCooldown()) { busySkips_++; if (err) *err = "EC 冷却中，跳过本轮"; return false; }
 
@@ -375,6 +408,21 @@ bool Ec::read(uint8_t reg, uint8_t& out, std::string* err) {
     if (!waitIbfClear(kIbfTimeout))          { noteFail(); if (err) *err = "地址未被 EC 接收"; return false; }
     if (!waitObfSet(kObfTimeout))            { noteFail(); if (err) *err = "EC 读响应超时"; return false; }
     if (!pioRead(EC_DATA_PORT, out))         { noteFail(); if (err) *err = "读数据端口失败"; return false; }
+
+    // ---- 4. 事务收尾确认：读完之后 OBF 必须已经清零 ----
+    // 如果 OBF 还置位，说明 EC 侧还有残留数据没被取走，本次读到的值可能是
+    // 上一个事务的（也就是「地址错位」）。这种情况宁可不采信，也不能把垃圾值
+    // 当成温度/占空比继续用下去。
+    {
+        uint8_t s2 = 0;
+        if (statusRead(s2) && (s2 & EC_OBF)) {
+            uint8_t dummy = 0;
+            pioRead(EC_DATA_PORT, dummy);        // 取走残留，避免污染下一次事务
+            noteFail();
+            if (err) *err = "读事务有残留数据，结果不可信";
+            return false;
+        }
+    }
 
     noteOk();
     return true;
@@ -408,6 +456,17 @@ bool Ec::write(uint8_t reg, uint8_t val, std::string* err) {
 
 // 写 -> 等稳定 -> 回读校验。
 // 优化：先读一次当前值，已经等于目标值就不写，减少一半总线事务。
+//
+// 2026-12-10 加固（针对"FanPilot 写坏 EC"的怀疑）：
+//   本机 EC 在总线争用时会出现「地址错位」——日志里读 0x2C 得到 0x90，
+//   而扫描发现 0x29 的值正好是 0x90。也就是说读事务实际落到了 0x29。
+//   同样的错位如果发生在写入阶段，就会把风扇上限（0~100）写进 0x29 这类
+//   无关寄存器，把 EC 状态越改越乱——这正是"越用越坏"的机制。
+//
+//   两道保险：
+//     1) 回读不符时先判断"这个值是不是邻近寄存器的值"。是 → 判定错位，
+//        立刻长时间冷却，并且**绝不重试**（重试等于继续往错的地方写）。
+//     2) 两次都失败时把目标寄存器恢复成 0xFF 安全值，不让它停在非法值上。
 bool Ec::writeVerify(uint8_t reg, uint8_t val, std::string* err) {
     std::string e;
     uint8_t cur = 0, rb = 0;
@@ -421,11 +480,45 @@ bool Ec::writeVerify(uint8_t reg, uint8_t val, std::string* err) {
     if (!read(reg, rb, &e)) { if (err) *err = e; return false; }
     if (rb == val) return true;
 
+    // ---- 错位检测：回读值是否恰好等于邻近某个寄存器的值 ----
+    // 实测案例：写 0x2C=0x2A，回读得 0x90，而 0x29 的值正是 0x90。
+    int misalignedAt = -1;
+    for (int delta = -6; delta <= 6; delta++) {
+        if (delta == 0) continue;
+        int r2 = (int)reg + delta;
+        if (r2 < 0 || r2 > 0xFF) continue;
+        uint8_t nv = 0;
+        if (read((uint8_t)r2, nv, nullptr) && nv == rb) {
+            misalignedAt = r2;
+            break;
+        }
+    }
+    if (misalignedAt >= 0) {
+        cooldownUntil_ = NowMs() + kCoolDownMs * 3;   // 错位 → 冷却 30 秒
+        LogLine("EC: 地址错位！写 0x%02X=%d 后回读得 %d，与 0x%02X 的值相同，"
+                "判定总线错位，进入 %lld 秒冷却（期间不做任何写入）",
+                reg, val, rb, misalignedAt, (long long)(kCoolDownMs * 3 / 1000));
+        if (err) *err = "EC 地址错位，进入 30 秒冷却";
+        return false;
+    }
+
     LogLine("EC: 回读不符 reg=0x%02X 写=0x%02X 读=0x%02X，重试一次", reg, val, rb);
+    ::Sleep(80);
     if (!write(reg, val, &e)) { if (err) *err = e; return false; }
     ::Sleep(120);
     if (!read(reg, rb, &e)) { if (err) *err = e; return false; }
     if (rb == val) return true;
+
+    // ---- 两次都失败：恢复安全值，别让寄存器停在非法状态 ----
+    if (reg == ecr::CAP_CPU || reg == ecr::CAP_GPU) {
+        LogLine("EC: 0x%02X 两次写入均失败（读回 %d），尝试恢复 0xFF 安全值", reg, rb);
+        uint8_t safe = 0;
+        if (write(reg, ecr::CAP_OFF, nullptr) && read(reg, safe, nullptr) && safe == ecr::CAP_OFF) {
+            LogLine("EC: 0x%02X 已恢复为 0xFF（不限制）", reg);
+        } else {
+            LogLine("EC: 0x%02X 恢复 0xFF 也失败，建议临时停用 FanPilot", reg);
+        }
+    }
 
     if (err) {
         char b[128];
@@ -489,6 +582,16 @@ bool Msr::readMsr(uint32_t msr, uint64_t& v) {
     if (FAILED(hr) || ret < 1) return false;
     v = out[0];
     return true;
+}
+
+// 写入 MSR。PawnIO 的 IntelMSR 模块导出 ioctl_write_msr(msr, value)。
+// 若模块只允许读，这里会返回 false —— 调用方必须能优雅降级。
+bool Msr::writeAny(uint32_t msr, uint64_t v) {
+    if (h_ == INVALID_HANDLE_VALUE) return false;
+    uint64_t in[2] = { (uint64_t)msr, v };
+    size_t ret = 0;
+    HRESULT_T hr = g_pio.execute(h_, "ioctl_write_msr", in, 2, nullptr, 0, &ret);
+    return SUCCEEDED(hr);
 }
 
 int Msr::readPackageTemp() {
