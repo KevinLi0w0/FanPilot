@@ -186,12 +186,32 @@ Step "安装后台服务"
 $scLine = 'sc.exe create FanPilotSvc binPath= "\"' + $exeSvc + '\"" start= auto DisplayName= "FanPilot Fan Control Service"'
 Say "    $scLine" 'DarkGray'
 $out = (cmd /c $scLine 2>&1) -join ' '
+$scExit = $LASTEXITCODE
 Say "    $out" 'DarkGray'
 
-if ($out -notmatch 'SUCCESS') {
-    Fail "创建服务失败。"
+# 不要按输出文本判断成功与否：简体中文系统 sc.exe 输出的是「成功」而不是 SUCCESS，
+# 之前的 -notmatch 'SUCCESS' 会把已经创建成功的服务误判为失败。
+$svcAfterCreate = Get-CimInstance Win32_Service -Filter "Name='FanPilotSvc'" -ErrorAction SilentlyContinue
+if (-not $svcAfterCreate) {
+    Fail "创建服务失败（sc 退出码 $scExit）。"
     Fail "常见原因：杀毒软件拦截了服务创建（被当作提权持久化行为）。"
     Fail "请把 FanPilot.exe / FanPilotSvc.exe 加入杀软白名单后重试。"
+    PauseExit 4
+}
+
+# 服务可能已存在但指向旧目录（旧服务没删干净）——确认路径是当前安装目录
+$svcPathNow = ($svcAfterCreate.PathName -replace '^"|"$','').Trim()
+if ($svcPathNow -ne $exeSvc) {
+    Say "    服务路径指向旧位置，重新配置: $svcPathNow" 'Yellow'
+    $cfgLine = 'sc.exe config FanPilotSvc binPath= "\"' + $exeSvc + '\""'
+    cmd /c $cfgLine | Out-Null
+    Start-Sleep -Milliseconds 400
+    $svcAfterCreate = Get-CimInstance Win32_Service -Filter "Name='FanPilotSvc'" -ErrorAction SilentlyContinue
+    $svcPathNow = if ($svcAfterCreate) { ($svcAfterCreate.PathName -replace '^"|"$','').Trim() } else { '' }
+}
+if (-not $svcAfterCreate -or $svcPathNow -ne $exeSvc) {
+    Fail "服务路径不是当前安装目录：$svcPathNow"
+    Fail "请重启电脑后重新运行安装脚本，或手动运行 卸载.cmd 再安装。"
     PauseExit 4
 }
 Ok "服务已创建（自动启动）"

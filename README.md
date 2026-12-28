@@ -1,10 +1,26 @@
-# FanPilot
+﻿# FanPilot
 
 **神舟战神 S8D6（广达 QNLXS）风扇曲线控温工具** — 图形化界面 · 后台服务 · 开机静默自启 · 单文件无依赖
 
-[![Download](https://img.shields.io/badge/下载-v1.2%20win64-22d3ee?style=flat-square)](https://github.com/KevinLi0w0/FanPilot/releases/latest)
+[![Download](https://img.shields.io/badge/下载-v1.3%20win64-22d3ee?style=flat-square)](https://github.com/KevinLi0w0/FanPilot/releases/latest)
 [![Platform](https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-0078d4?style=flat-square)](#系统要求)
 [![License](https://img.shields.io/badge/License-MIT-green?style=flat-square)](LICENSE)
+
+---
+
+
+> ## v1.3 更新（2026-12-28）
+>
+> - **安装脚本修复**：中文 Windows 上 `sc.exe` 创建服务成功时会输出「成功」，
+>   旧脚本只匹配英文 `SUCCESS`，会把已经创建成功的服务误报为「创建服务失败」。
+>   现在改为直接检查服务是否存在并校验服务路径是否指向当前安装目录。
+> - **界面卡死修复**：窗口最小化或被其他窗口遮挡后，DXGI 会返回 `DXGI_STATUS_OCCLUDED`。
+>   旧代码把 `g_occluded` 置为 true 后永远不会再清除，导致主循环再也不渲染，
+>   表现为界面完全卡死、点击无响应。现在用 `Present(0, DXGI_PRESENT_TEST)` 探测，
+>   窗口恢复可见后自动继续渲染。
+> - **共享内存互斥量**：正确处理 `WAIT_ABANDONED`，避免异常退出后互斥量卡住。
+>
+> v1.2 用户直接下载 v1.3 运行「安装或升级.cmd」即可。
 
 ---
 

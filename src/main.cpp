@@ -1,4 +1,4 @@
-// main.cpp — FanPilot 入口：窗口 / D3D11 / ImGui / 采样控制循环 / 托盘 / 看门狗
+﻿// main.cpp — FanPilot 入口：窗口 / D3D11 / ImGui / 采样控制循环 / 托盘 / 看门狗
 #include "common.h"
 #include "app.h"
 #include "ui/ui.h"
@@ -534,33 +534,101 @@ static int DoInstallService(bool start) {
         return 3;
     }
 
-    // 先停掉旧服务（如果存在）
-    runHiddenCmd(L"sc.exe stop FanPilotSvc");
-    ::Sleep(800);
-    runHiddenCmd(L"sc.exe delete FanPilotSvc");
-    ::Sleep(500);
-
-    std::wstring create = L"sc.exe create FanPilotSvc binPath= \"\\\"" + svc +
-                          L"\\\"\" start= auto DisplayName= \"FanPilot 风扇控制服务\"";
-    int rc = runHiddenCmd(create);
-    LogLine("安装服务: create rc=%d", rc);
-    if (rc != 0) {
-        ::MessageBoxW(nullptr, L"创建服务失败。请检查 FanPilotSvc.exe 是否被拦截。",
-                       L"FanPilot", MB_OK | MB_ICONERROR);
+    // 直接用 SCM API，不再拼接 sc.exe 命令行：
+    //   - sc.exe 的输出在中文系统是「成功」，匹配英文 SUCCESS 会误判失败
+    //   - 命令行里的 `binPath=` 引号转义容易出错
+    // 用 API 还能拿到精确的 Win32 错误码。
+    std::wstring binPath = L"\"" + svc + L"\"";
+    SC_HANDLE scm = ::OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT | SC_MANAGER_CREATE_SERVICE);
+    if (!scm) {
+        DWORD e = ::GetLastError();
+        wchar_t msg[256];
+        swprintf_s(msg, L"无法打开服务管理器（Win32 %lu）。请以管理员身份运行。", (unsigned long)e);
+        ::MessageBoxW(nullptr, msg, L"FanPilot", MB_OK | MB_ICONERROR);
         return 4;
     }
-    runHiddenCmd(L"sc.exe description FanPilotSvc \"按曲线自动控制风扇转速（EC 0x2C/0x2D）\"");
 
-    if (start) {
-        int rc2 = runHiddenCmd(L"sc.exe start FanPilotSvc");
-        LogLine("安装服务: start rc=%d", rc2);
-        ::MessageBoxW(nullptr, rc2 == 0
-                          ? L"后台服务已安装并启动。\n\n以后开机自动运行，不再需要管理员权限或 UAC。"
-                          : L"服务已创建，但启动失败。请查看 %APPDATA%\\FanPilot\\fanpilot.log",
-                       L"FanPilot", MB_OK | (rc2 == 0 ? MB_ICONINFORMATION : MB_ICONWARNING));
-    } else {
-        ::MessageBoxW(nullptr, L"后台服务已安装（未启动）。", L"FanPilot", MB_OK | MB_ICONINFORMATION);
+    // 停掉并删除旧服务定义，确保服务指向当前安装目录
+    SC_HANDLE old = ::OpenServiceW(scm, L"FanPilotSvc",
+        SERVICE_STOP | SERVICE_QUERY_STATUS | DELETE | SERVICE_CHANGE_CONFIG);
+    if (old) {
+        SERVICE_STATUS st;
+        if (::QueryServiceStatus(old, &st) && st.dwCurrentState != SERVICE_STOPPED) {
+            ::ControlService(old, SERVICE_CONTROL_STOP, &st);
+            for (int i = 0; i < 100; i++) {
+                ::Sleep(100);
+                if (!::QueryServiceStatus(old, &st) || st.dwCurrentState == SERVICE_STOPPED) break;
+            }
+        }
+        ::DeleteService(old);
+        ::CloseServiceHandle(old);
+        ::Sleep(500);
     }
+
+    SC_HANDLE sh = ::CreateServiceW(
+        scm, L"FanPilotSvc", L"FanPilot Fan Control Service",
+        SERVICE_ALL_ACCESS, SERVICE_WIN32_OWN_PROCESS, SERVICE_AUTO_START,
+        SERVICE_ERROR_NORMAL, binPath.c_str(), nullptr, nullptr, nullptr, nullptr, nullptr);
+    DWORD createErr = ::GetLastError();
+    if (!sh) {
+        // 服务可能因旧实例未删干净而仍存在：尝试打开并改配置
+        sh = ::OpenServiceW(scm, L"FanPilotSvc", SERVICE_ALL_ACCESS);
+        if (sh) {
+            if (!::ChangeServiceConfigW(sh, SERVICE_NO_CHANGE, SERVICE_AUTO_START,
+                    SERVICE_ERROR_NORMAL, binPath.c_str(), nullptr, nullptr, nullptr, nullptr,
+                    nullptr, L"FanPilot Fan Control Service")) {
+                DWORD e2 = ::GetLastError();
+                ::CloseServiceHandle(sh);
+                ::CloseServiceHandle(scm);
+                wchar_t msg[256];
+                swprintf_s(msg, L"服务配置失败（Win32 %lu）。", (unsigned long)e2);
+                ::MessageBoxW(nullptr, msg, L"FanPilot", MB_OK | MB_ICONERROR);
+                return 4;
+            }
+        } else {
+            ::CloseServiceHandle(scm);
+            wchar_t msg[256];
+            swprintf_s(msg, L"创建服务失败（Win32 %lu）。请检查 FanPilotSvc.exe 是否被杀毒软件拦截。",
+                       (unsigned long)createErr);
+            ::MessageBoxW(nullptr, msg, L"FanPilot", MB_OK | MB_ICONERROR);
+            return 4;
+        }
+    }
+
+    SERVICE_DESCRIPTIONW desc;
+    desc.lpDescription = (LPWSTR)L"FanPilot fan curve control (EC 0x2C/0x2D)";
+    ::ChangeServiceConfig2W(sh, SERVICE_CONFIG_DESCRIPTION, &desc);
+
+    bool running = false;
+    UINT boxIcon = MB_ICONWARNING;
+    const wchar_t* boxText = L"服务已创建，但启动失败。请查看 C:\\Windows\\System32\\config\\systemprofile\\AppData\\Roaming\\FanPilot\\fanpilot.log";
+    if (start) {
+        if (::StartServiceW(sh, 0, nullptr)) {
+            for (int i = 0; i < 100; i++) {
+                ::Sleep(100);
+                SERVICE_STATUS st;
+                if (::QueryServiceStatus(sh, &st) && st.dwCurrentState == SERVICE_RUNNING) {
+                    running = true;
+                    break;
+                }
+            }
+        } else if (::GetLastError() == ERROR_SERVICE_ALREADY_RUNNING) {
+            running = true;
+        }
+        LogLine("安装服务: start=%d running=%d err=%lu", start ? 1 : 0, running ? 1 : 0,
+                (unsigned long)::GetLastError());
+        if (running) {
+            boxIcon = MB_ICONINFORMATION;
+            boxText = L"后台服务已安装并启动。\n\n以后开机自动运行，不再需要管理员权限或 UAC。";
+        }
+    } else {
+        boxIcon = MB_ICONINFORMATION;
+        boxText = L"后台服务已安装（未启动）。";
+    }
+
+    ::CloseServiceHandle(sh);
+    ::CloseServiceHandle(scm);
+    ::MessageBoxW(nullptr, boxText, L"FanPilot", MB_OK | boxIcon);
     return 0;
 }
 
@@ -952,7 +1020,15 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int) {
         }
         if (!g_running) break;
 
-        if (g_occluded) { ::Sleep(10); continue; }
+        if (g_occluded) {
+            // 旧实现一旦 Present 返回 DXGI_STATUS_OCCLUDED 就把 g_occluded=true 并
+            // 永久 continue；但 Present 只在未 occluded 的分支里被调用，所以这个标志
+            // 永远清不掉，窗口被遮挡/最小化一次之后界面就"卡死"（不再刷新）。
+            // 正确做法：用 Present(0, DXGI_PRESENT_TEST) 周期性探测，恢复可见后放行。
+            HRESULT hrTest = g_swap ? g_swap->Present(0, DXGI_PRESENT_TEST) : S_OK;
+            if (hrTest == DXGI_STATUS_OCCLUDED) { ::Sleep(10); continue; }
+            g_occluded = false;
+        }
 
         if (g_resizeW || g_resizeH) {
             if (g_dev) {

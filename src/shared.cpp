@@ -68,7 +68,11 @@ void Shared::close() {
 
 bool Shared::lock(int timeoutMs) {
     if (!mtx_) return true;   // 无锁降级
-    return ::WaitForSingleObject(mtx_, (DWORD)timeoutMs) == WAIT_OBJECT_0;
+    DWORD r = ::WaitForSingleObject(mtx_, (DWORD)timeoutMs);
+    // WAIT_ABANDONED 也代表已经拿到互斥量（前一个持有者崩溃时内核这样返回）。
+    // 若不把它当成功并 ReleaseMutex，本进程会一直持有互斥量，导致对方/下一次
+    // snapshot 卡住（这也是 GUI 卡死的一个潜在来源）。
+    return (r == WAIT_OBJECT_0) || (r == WAIT_ABANDONED);
 }
 
 void Shared::unlock() {
