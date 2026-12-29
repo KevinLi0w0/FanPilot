@@ -220,49 +220,31 @@ static void ControlLoop() {
             }
         }
 
-        // ---- 硬件采样 ----
+        // ---- 温度采样 ----
+        // 2026-12-29 复盘（v1.2 引入的性能问题）：
+        //   v1.2 把温度读取改成了每 2 秒一次 ACPI-WMI（readHwInfo）。
+        //   实测每次 readHwInfo 要 27.5ms（包含 0x200 和 0x201 两次事务），
+        //   相当于每 2 秒让 BIOS 做一次 SMI，导致 PUBG 出现周期性微卡顿。
+        //   把采样间隔临时改成 10 秒后卡顿明显缓解，确认了这一点。
         //
-        // 2026-12-10 方案调整（关键）：
-        //   原来所有温度都走 EC 端口 I/O（0x58 / 0x2E / 0x2F），每 2 秒要和
-        //   BIOS 抢两次总线。实测结果是 33% 的读取失败、值错位（读 0x2C 拿到
-        //   0x29 的 0x90），并触发 ACPI 事件 13/15。
-        //
-        //   现在改为：温度/RPM 全部走 ACPI-WMI（GmWmi::readHwInfo，一次拿到
-        //   CPU 温度 + GPU 温度 + 双风扇 RPM），由 BIOS 代为执行，不碰端口。
-        //   EC 端口只保留「写风扇上限」这一件必须做的事。
-        //   端口访问频率因此从「每 2 秒 2~3 次」降到「只在需要调速时写」。
+        //   现在的策略：
+        //     · CPU 温度 → MSR（0x1B1/0x19C，独立通路，不经过 EC/WMI）
+        //     · GPU 温度 → NVML（独立通路）
+        //     · 主板温度/风扇占空比 → EC 端口，8 秒一次
+        //     · 不再在控制循环里调用 ACPI-WMI；WMI 只在启动时读取一次做诊断
+        //   这样高频路径上既没有 EC 端口争用，也没有 SMI 停顿。
         uint8_t v = 0;
-        int wmiCpuT = -1, wmiGpuT = -1, wmiFan1 = -1, wmiFan2 = -1;
 
-        if (g_gmwmi.isOpen() && now - lastEc >= 2000) {
-            lastEc = now;
-            GmWmi::HwInfo hi;
-            if (g_gmwmi.readHwInfo(hi)) {
-                if (hi.cpuTemp > 0 && hi.cpuTemp < 120) { wmiCpuT = hi.cpuTemp; cpuEcTemp = hi.cpuTemp; cpuStale = 0; }
-                if (hi.gpuTemp > 0 && hi.gpuTemp < 120) { wmiGpuT = hi.gpuTemp; gpuStale = 0; }
-                wmiFan1 = hi.fan1Rpm;
-                wmiFan2 = hi.fan2Rpm;
-                if (g_shm.lock()) {
-                    if (wmiGpuT > 0) g_shm.ptr()->gpuTemp = wmiGpuT;
-                    if (wmiFan1 > 0) g_shm.ptr()->fan1Rpm = wmiFan1;
-                    if (wmiFan2 > 0) g_shm.ptr()->fan2Rpm = wmiFan2;
-                    g_shm.unlock();
-                }
-                if (msrStale < 1000) { /* 保持 */ }
-            } else {
-                // WMI 也失败时，才退回用 EC 读一次（不再是常态路径）
-                if (g_ec.isOpen() && g_ec.read(ecr::TEMP_CPU, v)) { cpuEcTemp = v; cpuStale = 0; }
-                else if (cpuStale < 1000) cpuStale++;
-            }
-        }
-
-        // ---- EC 占空比（8 秒一次，仅用于界面显示；读失败不影响控制）----
+        // ---- EC 占空比与主板温度（8 秒一次；读失败不影响控制）----
         if (g_ec.isOpen() && now - lastDuty >= 8000) {
-            uint8_t d1 = 0, d2 = 0, d3 = 0;
+            uint8_t d1 = 0, d2 = 0, d3 = 0, t0 = 0;
             int dc = -1, dg = -1, db = -1;
             if (g_ec.read(ecr::DUTY_CPU, d1)) dc = d1;
             if (g_ec.read(ecr::DUTY_GPU, d2)) dg = d2;
             if (g_ec.read(ecr::TEMP_2, d3))   db = d3;   // 主板/供电区温度
+            // CPU EC 温度仅作为 MSR 不可用时的兜底，不再每 2 秒读
+            if (g_ec.read(ecr::TEMP_CPU, t0)) { cpuEcTemp = t0; cpuStale = 0; }
+            else if (cpuStale < 1000) cpuStale++;
             if (g_shm.lock()) {
                 if (dc >= 0) g_shm.ptr()->dutyC = dc;
                 if (dg >= 0) g_shm.ptr()->dutyG = dg;
@@ -282,8 +264,8 @@ static void ControlLoop() {
             lastMsr = now;
         }
 
-        // ---- GPU 温度兜底（WMI 没拿到时才用 NVML，2 秒）----
-        if (wmiGpuT <= 0 && now - lastGpu >= 2000) {
+        // ---- GPU 温度（NVML，2 秒；独立通路，不走 EC/WMI）----
+        if (now - lastGpu >= 2000) {
             int gt = g_gpu.read();
             if (gt > 0) {
                 if (g_shm.lock()) { g_shm.ptr()->gpuTemp = gt; g_shm.unlock(); }
@@ -293,9 +275,12 @@ static void ControlLoop() {
         }
 
         // ---- 决策 ----
-        bool useCore = (cpuCoreTemp > 0) && (msrStale < 2);
+        // CPU 温度优先使用 MSR；只有 MSR 不可用/gone stale 时才退回 EC。
+        // cpuOk 必须与「实际采用的那条通路」对应，否则 EC 兜底失败会把正常
+        // 的 MSR 温度一起判为无效。
+        bool useCore = (cpuCoreTemp > 0) && (msrStale < 5);
         int cpuT = useCore ? cpuCoreTemp : cpuEcTemp;
-        bool cpuOk = (cpuT > 0) && (cpuStale < 5);
+        bool cpuOk = useCore ? (cpuT > 0) : (cpuT > 0 && cpuStale < 5);
         int gpuT = g_shm.valid() ? g_shm.ptr()->gpuTemp : -1;
         bool gpuOk = (gpuT > 0) && (gpuStale < 5);
 

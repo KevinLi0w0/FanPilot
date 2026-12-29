@@ -1,13 +1,24 @@
-﻿# FanPilot
+# FanPilot
 
 **神舟战神 S8D6（广达 QNLXS）风扇曲线控温工具** — 图形化界面 · 后台服务 · 开机静默自启 · 单文件无依赖
 
-[![Download](https://img.shields.io/badge/下载-v1.3%20win64-22d3ee?style=flat-square)](https://github.com/KevinLi0w0/FanPilot/releases/latest)
+[![Download](https://img.shields.io/badge/下载-v1.4%20win64-22d3ee?style=flat-square)](https://github.com/KevinLi0w0/FanPilot/releases/latest)
 [![Platform](https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-0078d4?style=flat-square)](#系统要求)
 [![License](https://img.shields.io/badge/License-MIT-green?style=flat-square)](LICENSE)
 
 ---
 
+> ## v1.4 更新（2026-12-29）
+>
+> - **修复 PUBG 周期性微卡顿**：v1.2 把 CPU/GPU 温度改成每 2 秒一次 ACPI-WMI，
+>   实测每次 `readHwInfo` 需要约 **27.5ms**（包含 `0x200`、`0x201` 两次 SMI 事务），
+>   造成每 2 秒一次的系统停顿。v1.4 改为：
+>   - CPU 温度走 **MSR**、GPU 温度走 **NVML**（均为独立通路，不阻塞 EC）
+>   - WMI 只在启动时读一次做诊断，不再进入控制循环
+>   - EC 只保留 8 秒一次的主板温度/风扇占空比读取
+> - 建议 v1.2、v1.3 用户升级到 v1.4。
+
+---
 
 > ## v1.3 更新（2026-12-28）
 >
